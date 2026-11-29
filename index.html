@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>보안 입력</title>
+<!--
+  일회용 보안 입력 화면 (GitHub Pages 등 정적 호스팅에 이 파일 하나만 올린다).
+  - 앱은 링크를 보내기 전에 올라가 있는 이 파일이 앱에 든 원본과 같은지 확인한다. 고치면 앱과 함께 다시 올린다.
+  - 받는 값은 이 화면 안에서 암호화되어 중계(ntfy)로 간다. 이 화면은 아무것도 저장하지 않는다.
+  - 링크 정보는 주소의 # 뒤에 있어 서버로 전달되지 않는다. 읽은 뒤 주소창에서 지운다.
+  - 암호화: ECDH P-256(일회용) → HKDF-SHA256(salt=토픽, info="tr-secure-v1") → AES-256-GCM(AAD=토픽)
+    lib/agent/secure.js 의 decrypt 와 짝이다. 규칙을 바꾸면 두 곳을 함께 바꾸고 v를 올린다.
+-->
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2129; --sub:#5b6472; --line:#dfe3e8; --accent:#3559e0; --warn:#b42318; --ok:#127a3e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --card:#1e2127; --text:#e8eaed; --sub:#a0a7b2; --line:#343842; --accent:#7d97ff; --warn:#ff8a80; --ok:#6fd39a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+  main { max-width:460px; margin:0 auto; padding:20px 16px 40px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 16px; }
+  h1 { font-size:19px; margin:0 0 4px; }
+  .site { color:var(--sub); font-size:14px; margin:0 0 14px; }
+  .word { display:flex; align-items:center; gap:8px; background:color-mix(in srgb, var(--accent) 10%, transparent); border-radius:10px; padding:10px 12px; margin-bottom:16px; font-size:14px; }
+  .word b { font-size:17px; letter-spacing:.5px; }
+  label { display:block; font-size:14px; font-weight:600; margin:14px 0 6px; }
+  .rule { font-weight:400; color:var(--sub); font-size:12.5px; display:block; margin-top:2px; }
+  .row { display:flex; gap:6px; }
+  input { flex:1; width:100%; font-size:17px; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:transparent; color:var(--text); }
+  input:focus { outline:2px solid var(--accent); outline-offset:0; border-color:transparent; }
+  .eye { flex:none; border:1px solid var(--line); background:transparent; color:var(--sub); border-radius:10px; padding:0 12px; font-size:13px; }
+  button.send { width:100%; margin-top:20px; padding:13px; font-size:17px; font-weight:600; border:0; border-radius:12px; background:var(--accent); color:#fff; }
+  button.send:disabled { opacity:.5; }
+  .note { color:var(--sub); font-size:12.5px; margin-top:14px; }
+  .msg { margin-top:14px; font-size:14px; }
+  .msg.err { color:var(--warn); } .msg.ok { color:var(--ok); }
+  .timer { float:right; color:var(--sub); font-size:13px; font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card" id="card">
+    <span class="timer" id="timer"></span>
+    <h1 id="purpose">보안 입력</h1>
+    <p class="site" id="site"></p>
+    <div class="word" id="wordBox" hidden>확인 단어 <b id="word"></b><span style="color:var(--sub)">· 링크를 받은 메시지의 단어와 같은지 확인하세요</span></div>
+    <form id="form" autocomplete="off" novalidate></form>
+    <p class="msg" id="msg"></p>
+    <p class="note">입력한 값은 이 화면 안에서 암호화되어 링크를 보낸 PC 앱만 풀 수 있습니다. AI에게 전달되지 않고 어디에도 저장되지 않습니다. 비밀번호는 앱도 저장하지 않으니 따로 기록해 두세요.</p>
+  </div>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const msg = (t, cls) => { $("msg").textContent = t; $("msg").className = `msg ${cls || ""}`; };
+  const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const unb64u = (s) => { s = String(s || "").replace(/-/g, "+").replace(/_/g, "/"); while (s.length % 4) s += "="; return Uint8Array.from(atob(s), (c) => c.charCodeAt(0)); };
+
+  const p = new URLSearchParams(location.hash.slice(1));
+  // 열쇠·토픽이 주소창·방문 기록에 남지 않게 지운다 (값은 이 페이지 메모리에만)
+  try { history.replaceState(null, "", location.pathname); } catch { /* ignore */ }
+  const need = ["v", "k", "t", "r", "e", "f"];
+  if (need.some((k) => !p.get(k)) || p.get("v") !== "1") { msg("링크가 올바르지 않습니다. 받은 링크를 다시 눌러 주세요.", "err"); return; }
+  const relay = p.get("r");
+  if (!/^https:\/\//.test(relay) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(relay)) { msg("허용되지 않은 중계 주소입니다.", "err"); return; }
+  if (!crypto || !crypto.subtle) { msg("이 브라우저에서는 암호화를 쓸 수 없습니다 (https 주소로 열어 주세요).", "err"); return; }
+
+  let fields;
+  try { fields = JSON.parse(new TextDecoder().decode(unb64u(p.get("f")))); } catch { fields = null; }
+  if (!Array.isArray(fields) || !fields.length) { msg("받을 칸 정보가 없습니다.", "err"); return; }
+  $("purpose").textContent = p.get("p") || "보안 입력";
+  $("site").textContent = p.get("s") || "";
+  if (p.get("w")) { $("word").textContent = p.get("w"); $("wordBox").hidden = false; }
+
+  const exp = Number(p.get("e"));
+  const form = $("form");
+  const TYPES = { password: "password", password_confirm: "password", email: "email", phone: "tel", otp: "text" };
+  fields.forEach((f, i) => {
+    const lab = document.createElement("label");
+    lab.htmlFor = `f${i}`;
+    lab.textContent = f.n;
+    if (f.r) { const r = document.createElement("span"); r.className = "rule"; r.textContent = f.r; lab.appendChild(r); }
+    const row = document.createElement("div"); row.className = "row";
+    const inp = document.createElement("input");
+    inp.id = `f${i}`; inp.type = TYPES[f.k] || "text";
+    inp.autocomplete = f.k === "password" || f.k === "password_confirm" ? "new-password" : "off";
+    inp.autocapitalize = "off"; inp.spellcheck = false;
+    if (f.k === "otp" || f.k === "birth") inp.inputMode = "numeric";
+    if (f.k === "birth") inp.placeholder = "예) 19900101";
+    row.appendChild(inp);
+    if (inp.type === "password") {
+      const eye = document.createElement("button");
+      eye.type = "button"; eye.className = "eye"; eye.textContent = "보기";
+      eye.onclick = () => { inp.type = inp.type === "password" ? "text" : "password"; eye.textContent = inp.type === "password" ? "보기" : "숨기기"; };
+      row.appendChild(eye);
+    }
+    form.appendChild(lab); form.appendChild(row);
+  });
+  const btn = document.createElement("button");
+  btn.className = "send"; btn.type = "submit"; btn.textContent = "보내기";
+  form.appendChild(btn);
+
+  const tick = () => {
+    const left = Math.max(0, Math.round((exp - Date.now()) / 1000));
+    $("timer").textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    if (!left) { btn.disabled = true; msg("시간이 지났습니다. 비서에게 다시 요청해 주세요.", "err"); clearInterval(tm); }
+  };
+  const tm = setInterval(tick, 1000); tick();
+
+  async function seal(values) {
+    const s = crypto.subtle;
+    const pub = await s.importKey("raw", unb64u(p.get("k")), { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const mine = await s.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const bits = await s.deriveBits({ name: "ECDH", public: pub }, mine.privateKey, 256);
+    const hk = await s.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
+    const topic = new TextEncoder().encode(p.get("t"));
+    const key = await s.deriveKey({ name: "HKDF", hash: "SHA-256", salt: topic, info: new TextEncoder().encode("tr-secure-v1") }, hk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await s.encrypt({ name: "AES-GCM", iv, additionalData: topic }, key, new TextEncoder().encode(JSON.stringify({ values, at: Date.now() })));
+    const epk = await s.exportKey("raw", mine.publicKey);
+    return JSON.stringify({ v: "1", epk: b64u(epk), iv: b64u(iv), ct: b64u(ct) });
+  }
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (Date.now() > exp) return tick();
+    const inputs = fields.map((_, i) => $(`f${i}`));
+    const values = inputs.map((x) => x.value);
+    const empty = fields.findIndex((f, i) => !values[i]);
+    if (empty >= 0) { msg(`'${fields[empty].n}'을(를) 입력해 주세요.`, "err"); inputs[empty].focus(); return; }
+    const pw = fields.findIndex((f) => f.k === "password"), pc = fields.findIndex((f) => f.k === "password_confirm");
+    if (pw >= 0 && pc >= 0 && values[pw] !== values[pc]) { msg("비밀번호와 비밀번호 확인이 다릅니다.", "err"); inputs[pc].focus(); return; }
+    btn.disabled = true; msg("암호화해서 보내는 중…");
+    try {
+      const body = await seal(values);
+      const r = await fetch(`${relay}/${encodeURIComponent(p.get("t"))}`, { method: "POST", body, headers: { "Content-Type": "text/plain" }, referrerPolicy: "no-referrer" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      inputs.forEach((x) => { x.value = ""; x.disabled = true; });
+      clearInterval(tm);
+      msg("보냈습니다. PC 앱이 받아 바로 넣습니다. 이 창을 닫아도 됩니다.", "ok");
+    } catch (e) {
+      btn.disabled = false;
+      msg(`보내지 못했습니다 (${e.message}). 잠시 뒤 다시 눌러 주세요.`, "err");
+    }
+  });
+})();
+</script>
+</body>
+</html>
