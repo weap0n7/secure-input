@@ -35,6 +35,9 @@
   .note { color:var(--sub); font-size:12.5px; margin-top:14px; }
   .msg { margin-top:14px; font-size:14px; }
   .msg.err { color:var(--warn); } .msg.ok { color:var(--ok); }
+  .save { display:flex; gap:8px; align-items:flex-start; margin-top:16px; font-size:14px; font-weight:600; }
+  .save input { flex:none; width:18px; height:18px; margin:2px 0 0; padding:0; }
+  .save small { display:block; font-weight:400; color:var(--sub); font-size:12.5px; }
   .timer { float:right; color:var(--sub); font-size:13px; font-variant-numeric:tabular-nums; }
 </style>
 </head>
@@ -47,7 +50,7 @@
     <div class="word" id="wordBox" hidden>확인 단어 <b id="word"></b><span style="color:var(--sub)">· 링크를 받은 메시지의 단어와 같은지 확인하세요</span></div>
     <form id="form" autocomplete="off" novalidate></form>
     <p class="msg" id="msg"></p>
-    <p class="note">입력한 값은 이 화면 안에서 암호화되어 링크를 보낸 PC 앱만 풀 수 있습니다. AI에게 전달되지 않고 어디에도 저장되지 않습니다. 비밀번호는 앱도 저장하지 않으니 따로 기록해 두세요.</p>
+    <p class="note">입력한 값은 이 화면 안에서 암호화되어 링크를 보낸 PC 앱만 풀 수 있습니다. AI에게는 전달되지 않습니다.</p>
   </div>
 </main>
 <script>
@@ -97,6 +100,21 @@
     }
     form.appendChild(lab); form.appendChild(row);
   });
+  // 로그인 양식이면 앱이 "이 PC에 저장"을 고를 수 있게 한다 (sv=1). 고른 것은 암호문 안에 함께 간다
+  let save = null;
+  if (p.get("sv") === "1") {
+    const lab = document.createElement("label");
+    lab.className = "save";
+    save = document.createElement("input");
+    save.type = "checkbox"; save.id = "save";
+    const t = document.createElement("span");
+    t.textContent = "이 PC에 저장";
+    const sm = document.createElement("small");
+    sm.textContent = "링크를 보낸 PC의 Windows 보안 저장소에 잠가 두고, 다음부터 이 사이트는 묻지 않고 바로 로그인합니다.";
+    t.appendChild(sm);
+    lab.appendChild(save); lab.appendChild(t);
+    form.appendChild(lab);
+  }
   const btn = document.createElement("button");
   btn.className = "send"; btn.type = "submit"; btn.textContent = "보내기";
   form.appendChild(btn);
@@ -108,7 +126,7 @@
   };
   const tm = setInterval(tick, 1000); tick();
 
-  async function seal(values) {
+  async function seal(values, keep) {
     const s = crypto.subtle;
     const pub = await s.importKey("raw", unb64u(p.get("k")), { name: "ECDH", namedCurve: "P-256" }, false, []);
     const mine = await s.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
@@ -117,7 +135,7 @@
     const topic = new TextEncoder().encode(p.get("t"));
     const key = await s.deriveKey({ name: "HKDF", hash: "SHA-256", salt: topic, info: new TextEncoder().encode("tr-secure-v1") }, hk, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await s.encrypt({ name: "AES-GCM", iv, additionalData: topic }, key, new TextEncoder().encode(JSON.stringify({ values, at: Date.now() })));
+    const ct = await s.encrypt({ name: "AES-GCM", iv, additionalData: topic }, key, new TextEncoder().encode(JSON.stringify({ values, at: Date.now(), ...(keep == null ? {} : { save: keep }) })));
     const epk = await s.exportKey("raw", mine.publicKey);
     return JSON.stringify({ v: "1", epk: b64u(epk), iv: b64u(iv), ct: b64u(ct) });
   }
@@ -133,10 +151,11 @@
     if (pw >= 0 && pc >= 0 && values[pw] !== values[pc]) { msg("비밀번호와 비밀번호 확인이 다릅니다.", "err"); inputs[pc].focus(); return; }
     btn.disabled = true; msg("암호화해서 보내는 중…");
     try {
-      const body = await seal(values);
+      const body = await seal(values, save ? save.checked : null);
       const r = await fetch(`${relay}/${encodeURIComponent(p.get("t"))}`, { method: "POST", body, headers: { "Content-Type": "text/plain" }, referrerPolicy: "no-referrer" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       inputs.forEach((x) => { x.value = ""; x.disabled = true; });
+      if (save) save.disabled = true;
       clearInterval(tm);
       msg("보냈습니다. PC 앱이 받아 바로 넣습니다. 이 창을 닫아도 됩니다.", "ok");
     } catch (e) {
